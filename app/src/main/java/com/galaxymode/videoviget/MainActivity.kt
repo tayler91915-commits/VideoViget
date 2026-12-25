@@ -7,20 +7,25 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.View
 import android.widget.ImageView
+import android.widget.RadioGroup
 import android.widget.SeekBar
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.AppCompatButton
+import androidx.appcompat.widget.AppCompatRadioButton
 import androidx.core.content.ContextCompat
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : AppCompatActivity() {
 
@@ -28,12 +33,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvPlaceholder: TextView
     private lateinit var tvStatus: TextView
     private lateinit var tvRadiusLabel: TextView
-    private lateinit var tvSpeedLabel: TextView
+    private lateinit var tvFpsLabel: TextView
     private lateinit var seekRadius: SeekBar
-    private lateinit var seekSpeed: SeekBar
+    private lateinit var rgFps: RadioGroup
+    private lateinit var rbFps60: AppCompatRadioButton
+    private lateinit var rbFps30: AppCompatRadioButton
+    private lateinit var rbFps20: AppCompatRadioButton
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val uiHandler = Handler(Looper.getMainLooper())
+    private val previewLoadGen = AtomicInteger(0)
 
     @Volatile
     private var previewFrames: List<Bitmap> = emptyList()
@@ -53,7 +62,11 @@ class MainActivity : AppCompatActivity() {
     private val previewRunnable = object : Runnable {
         override fun run() {
             if (!isPreviewPlaying) return
+
+            val startTime = SystemClock.elapsedRealtime()
             val frames = previewFrames
+            val targetFps = getSavedFps()
+
             if (frames.isNotEmpty()) {
                 val frame = frames[previewIndex % frames.size]
                 val prefs = getSharedPreferences(VideoProcessor.PREFS_NAME, Context.MODE_PRIVATE)
@@ -67,10 +80,13 @@ class MainActivity : AppCompatActivity() {
                 ivPreview.setImageBitmap(
                     VideoProcessor.cropAndRoundBitmap(frame, scaledW, scaledH, corner)
                 )
-                previewIndex++
+                previewIndex = (previewIndex + 1) % frames.size
             }
-            val delay = getSavedFrameDelayMs()
-            uiHandler.postDelayed(this, delay)
+
+            val elapsed = SystemClock.elapsedRealtime() - startTime
+            val targetDelay = VideoProcessor.getFrameDelayMs(targetFps)
+            val nextDelay = (targetDelay - elapsed).coerceAtLeast(4L)
+            uiHandler.postDelayed(this, nextDelay)
         }
     }
 
@@ -82,22 +98,29 @@ class MainActivity : AppCompatActivity() {
         tvPlaceholder = findViewById(R.id.tv_placeholder)
         tvStatus = findViewById(R.id.tv_status)
         tvRadiusLabel = findViewById(R.id.tv_radius_label)
-        tvSpeedLabel = findViewById(R.id.tv_speed_label)
+        tvFpsLabel = findViewById(R.id.tv_fps_label)
         seekRadius = findViewById(R.id.seek_radius)
-        seekSpeed = findViewById(R.id.seek_speed)
+        rgFps = findViewById(R.id.rg_fps)
+        rbFps60 = findViewById(R.id.rb_fps_60)
+        rbFps30 = findViewById(R.id.rb_fps_30)
+        rbFps20 = findViewById(R.id.rb_fps_20)
 
         requestNotificationPermissionIfNeeded()
 
         val prefs = getSharedPreferences(VideoProcessor.PREFS_NAME, Context.MODE_PRIVATE)
         val savedCorner = prefs.getInt(VideoProcessor.KEY_CORNER_PERCENT, 100)
-        val savedDelay = prefs.getLong(VideoProcessor.KEY_FRAME_DELAY_MS, 140L).toInt()
+        val savedFps = getSavedFps()
 
         seekRadius.progress = savedCorner
         updateRadiusLabel(savedCorner)
 
-        // Ползунок 0..200: чем больше значение, тем быстрее (меньше задержка 300..100 мс)
-        seekSpeed.progress = (300 - savedDelay).coerceIn(0, 200)
-        updateSpeedLabel(savedDelay.toLong())
+        val checkedId = when (savedFps) {
+            VideoProcessor.FPS_60 -> R.id.rb_fps_60
+            VideoProcessor.FPS_20 -> R.id.rb_fps_20
+            else -> R.id.rb_fps_30
+        }
+        rgFps.check(checkedId)
+        updateFpsUi(savedFps)
 
         seekRadius.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
@@ -112,16 +135,17 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        seekSpeed.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
-                val delayMs = (300L - progress).coerceIn(100L, 300L)
-                updateSpeedLabel(delayMs)
-                prefs.edit().putLong(VideoProcessor.KEY_FRAME_DELAY_MS, delayMs).apply()
+        rgFps.setOnCheckedChangeListener { _, id ->
+            val selectedFps = when (id) {
+                R.id.rb_fps_60 -> VideoProcessor.FPS_60
+                R.id.rb_fps_20 -> VideoProcessor.FPS_20
+                else -> VideoProcessor.FPS_30
             }
-
-            override fun onStartTrackingTouch(sb: SeekBar?) {}
-            override fun onStopTrackingTouch(sb: SeekBar?) {}
-        })
+            prefs.edit().putInt(VideoProcessor.KEY_TARGET_FPS, selectedFps).apply()
+            updateFpsUi(selectedFps)
+            reloadPreviewForCurrentFps()
+            notifyWidgetService(VideoWidgetService.ACTION_RELOAD_VIDEO)
+        }
 
         findViewById<AppCompatButton>(R.id.btn_pick_video).setOnClickListener {
             pickVideoLauncher.launch("video/*")
@@ -151,6 +175,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         isPreviewPlaying = false
+        previewLoadGen.incrementAndGet()
         uiHandler.removeCallbacks(previewRunnable)
         ioExecutor.shutdownNow()
     }
@@ -167,9 +192,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun getSavedFrameDelayMs(): Long {
+    private fun getSavedFps(): Int {
         val prefs = getSharedPreferences(VideoProcessor.PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getLong(VideoProcessor.KEY_FRAME_DELAY_MS, 140L).coerceIn(100L, 300L)
+        return VideoProcessor.normalizeFps(
+            prefs.getInt(VideoProcessor.KEY_TARGET_FPS, VideoProcessor.DEFAULT_FPS)
+        )
     }
 
     private fun updateRadiusLabel(progress: Int) {
@@ -180,21 +207,35 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateSpeedLabel(delayMs: Long) {
-        val label = when {
-            delayMs <= 125L -> "высокая"
-            delayMs <= 180L -> "оптимальная"
-            else -> "плавная (экономная)"
+    private fun updateFpsUi(fps: Int) {
+        val safeFps = VideoProcessor.normalizeFps(fps)
+        tvFpsLabel.text = "Плавность видео: ${VideoProcessor.getFpsDisplayName(safeFps)}"
+
+        val options = listOf(
+            rbFps60 to (safeFps == VideoProcessor.FPS_60),
+            rbFps30 to (safeFps == VideoProcessor.FPS_30),
+            rbFps20 to (safeFps == VideoProcessor.FPS_20)
+        )
+        for ((button, isActive) in options) {
+            button.alpha = if (isActive) 1.0f else 0.78f
+            button.typeface = if (isActive) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
         }
-        tvSpeedLabel.text = "Скорость воспроизведения: $label"
     }
 
     private fun processPickedVideo(uri: Uri) {
-        tvStatus.text = "Удаляем звук и обрабатываем видео..."
+        val targetFps = getSavedFps()
+        val label = VideoProcessor.getFpsDisplayName(targetFps)
+        val myGen = previewLoadGen.incrementAndGet()
+
+        tvStatus.text = "Удаляем звук и готовим кадры ($label)..."
         ioExecutor.execute {
             try {
                 val savedFile = VideoProcessor.saveVideoWithoutAudio(this, uri)
-                val frames = VideoProcessor.extractFrames(savedFile)
+                val frames = VideoProcessor.extractFrames(savedFile, targetFps) {
+                    myGen == previewLoadGen.get()
+                }
+                if (myGen != previewLoadGen.get()) return@execute
+
                 runOnUiThread {
                     if (frames.isEmpty()) {
                         tvStatus.text = "Не удалось прочитать кадры из этого видео."
@@ -203,18 +244,52 @@ class MainActivity : AppCompatActivity() {
                     previewFrames = frames
                     previewIndex = 0
                     tvPlaceholder.visibility = View.GONE
-                    tvStatus.text = "Готово! Звук удалён. Виджет обновлён."
+                    tvStatus.text = "Готово! Звук удалён • $label (${frames.size} кадров)."
 
-                    if (!isPreviewPlaying) {
-                        isPreviewPlaying = true
-                        uiHandler.post(previewRunnable)
-                    }
+                    uiHandler.removeCallbacks(previewRunnable)
+                    isPreviewPlaying = true
+                    uiHandler.post(previewRunnable)
+
                     notifyWidgetService(VideoWidgetService.ACTION_RELOAD_VIDEO)
                 }
             } catch (e: Exception) {
-                runOnUiThread {
-                    tvStatus.text = "Ошибка: ${e.message}"
+                if (myGen == previewLoadGen.get()) {
+                    runOnUiThread {
+                        tvStatus.text = "Ошибка: ${e.message}"
+                    }
                 }
+            }
+        }
+    }
+
+    private fun reloadPreviewForCurrentFps() {
+        val file = VideoProcessor.getSavedVideoFile(this)
+        val targetFps = getSavedFps()
+        val label = VideoProcessor.getFpsDisplayName(targetFps)
+
+        if (!file.exists()) {
+            tvStatus.text = "Выбран режим: $label. Теперь выберите видео."
+            return
+        }
+
+        val myGen = previewLoadGen.incrementAndGet()
+        tvStatus.text = "Пересобираем кадры: $label..."
+
+        ioExecutor.execute {
+            val frames = VideoProcessor.extractFrames(file, targetFps) {
+                myGen == previewLoadGen.get()
+            }
+            if (myGen != previewLoadGen.get() || frames.isEmpty()) return@execute
+
+            runOnUiThread {
+                previewFrames = frames
+                previewIndex = 0
+                tvPlaceholder.visibility = View.GONE
+                tvStatus.text = "Режим «$label» готов (${frames.size} кадров, без звука)."
+
+                uiHandler.removeCallbacks(previewRunnable)
+                isPreviewPlaying = true
+                uiHandler.post(previewRunnable)
             }
         }
     }
@@ -223,17 +298,22 @@ class MainActivity : AppCompatActivity() {
         val file = VideoProcessor.getSavedVideoFile(this)
         if (!file.exists()) return
 
+        val targetFps = getSavedFps()
+        val myGen = previewLoadGen.incrementAndGet()
+
         ioExecutor.execute {
-            val frames = VideoProcessor.extractFrames(file)
-            if (frames.isNotEmpty()) {
-                runOnUiThread {
-                    previewFrames = frames
-                    previewIndex = 0
-                    tvPlaceholder.visibility = View.GONE
-                    if (!isPreviewPlaying) {
-                        isPreviewPlaying = true
-                        uiHandler.post(previewRunnable)
-                    }
+            val frames = VideoProcessor.extractFrames(file, targetFps) {
+                myGen == previewLoadGen.get()
+            }
+            if (myGen != previewLoadGen.get() || frames.isEmpty()) return@execute
+
+            runOnUiThread {
+                previewFrames = frames
+                previewIndex = 0
+                tvPlaceholder.visibility = View.GONE
+                if (!isPreviewPlaying) {
+                    isPreviewPlaying = true
+                    uiHandler.post(previewRunnable)
                 }
             }
         }
