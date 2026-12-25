@@ -18,12 +18,14 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.view.View
 import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 class VideoWidgetService : Service() {
 
@@ -38,6 +40,7 @@ class VideoWidgetService : Service() {
     private lateinit var renderThread: HandlerThread
     private lateinit var renderHandler: Handler
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val loadGeneration = AtomicInteger(0)
 
     @Volatile
     private var frames: List<Bitmap> = emptyList()
@@ -45,8 +48,11 @@ class VideoWidgetService : Service() {
     @Volatile
     private var isScreenOn: Boolean = true
 
-    private var currentIndex = 0
-    private var isLoopRunning = false
+    @Volatile
+    private var currentIndex: Int = 0
+
+    @Volatile
+    private var isLoopRunning: Boolean = false
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -70,6 +76,7 @@ class VideoWidgetService : Service() {
         override fun run() {
             if (!isLoopRunning || !isScreenOn) return
 
+            val startTime = SystemClock.elapsedRealtime()
             val manager = AppWidgetManager.getInstance(this@VideoWidgetService)
             val widgetIds = manager.getAppWidgetIds(
                 ComponentName(this@VideoWidgetService, VideoWidgetProvider::class.java)
@@ -80,11 +87,13 @@ class VideoWidgetService : Service() {
                 return
             }
 
-            pushFrameToAllWidgets(manager, widgetIds, advanceFrame = true)
+            val targetFps = getSavedFps()
+            pushFrameToAllWidgets(manager, widgetIds, targetFps, advanceFrame = true)
 
-            val prefs = getSharedPreferences(VideoProcessor.PREFS_NAME, Context.MODE_PRIVATE)
-            val delayMs = prefs.getLong(VideoProcessor.KEY_FRAME_DELAY_MS, 140L).coerceIn(100L, 300L)
-            renderHandler.postDelayed(this, delayMs)
+            val elapsed = SystemClock.elapsedRealtime() - startTime
+            val targetDelay = VideoProcessor.getFrameDelayMs(targetFps)
+            val nextDelay = (targetDelay - elapsed).coerceAtLeast(4L)
+            renderHandler.postDelayed(this, nextDelay)
         }
     }
 
@@ -124,7 +133,7 @@ class VideoWidgetService : Service() {
                             ComponentName(this, VideoWidgetProvider::class.java)
                         )
                         if (ids.isNotEmpty()) {
-                            pushFrameToAllWidgets(manager, ids, advanceFrame = false)
+                            pushFrameToAllWidgets(manager, ids, getSavedFps(), advanceFrame = false)
                         }
                     }
                 }
@@ -139,6 +148,13 @@ class VideoWidgetService : Service() {
             }
         }
         return START_STICKY
+    }
+
+    private fun getSavedFps(): Int {
+        val prefs = getSharedPreferences(VideoProcessor.PREFS_NAME, Context.MODE_PRIVATE)
+        return VideoProcessor.normalizeFps(
+            prefs.getInt(VideoProcessor.KEY_TARGET_FPS, VideoProcessor.DEFAULT_FPS)
+        )
     }
 
     private fun loadFramesAsync() {
@@ -156,16 +172,21 @@ class VideoWidgetService : Service() {
             return
         }
 
+        val targetFps = getSavedFps()
+        val myGen = loadGeneration.incrementAndGet()
+
         ioExecutor.execute {
-            val extracted = VideoProcessor.extractFrames(file)
-            if (extracted.isNotEmpty()) {
-                frames = extracted
-                currentIndex = 0
-                isLoopRunning = true
-                renderHandler.removeCallbacks(renderRunnable)
-                if (isScreenOn) {
-                    renderHandler.post(renderRunnable)
-                }
+            val extracted = VideoProcessor.extractFrames(file, targetFps) {
+                loadGeneration.get() == myGen
+            }
+            if (loadGeneration.get() != myGen || extracted.isEmpty()) return@execute
+
+            frames = extracted
+            currentIndex = 0
+            isLoopRunning = true
+            renderHandler.removeCallbacks(renderRunnable)
+            if (isScreenOn) {
+                renderHandler.post(renderRunnable)
             }
         }
     }
@@ -173,6 +194,7 @@ class VideoWidgetService : Service() {
     private fun pushFrameToAllWidgets(
         manager: AppWidgetManager,
         widgetIds: IntArray,
+        targetFps: Int,
         advanceFrame: Boolean
     ) {
         val currentFrames = frames
@@ -192,7 +214,7 @@ class VideoWidgetService : Service() {
 
         for (widgetId in widgetIds) {
             try {
-                val (pxW, pxH) = getWidgetPixelSize(manager, widgetId)
+                val (pxW, pxH) = getWidgetPixelSize(manager, widgetId, targetFps)
                 val rounded = VideoProcessor.cropAndRoundBitmap(frame, pxW, pxH, cornerPercent)
 
                 val views = RemoteViews(packageName, R.layout.widget_video)
@@ -216,7 +238,11 @@ class VideoWidgetService : Service() {
         }
     }
 
-    private fun getWidgetPixelSize(manager: AppWidgetManager, widgetId: Int): Pair<Int, Int> {
+    private fun getWidgetPixelSize(
+        manager: AppWidgetManager,
+        widgetId: Int,
+        targetFps: Int
+    ): Pair<Int, Int> {
         val options = manager.getAppWidgetOptions(widgetId)
         val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
@@ -238,8 +264,7 @@ class VideoWidgetService : Service() {
         var pxW = (widthDp * density).toInt().coerceAtLeast(40)
         var pxH = (heightDp * density).toInt().coerceAtLeast(40)
 
-        // Ограничиваем максимальную сторону, чтобы вес кадра всегда был меньше лимита RemoteViews
-        val maxSide = 360
+        val maxSide = VideoProcessor.getWidgetMaxSide(targetFps)
         val largest = maxOf(pxW, pxH)
         if (largest > maxSide) {
             val ratio = maxSide.toFloat() / largest.toFloat()
@@ -298,6 +323,7 @@ class VideoWidgetService : Service() {
 
     override fun onDestroy() {
         isLoopRunning = false
+        loadGeneration.incrementAndGet()
         renderHandler.removeCallbacksAndMessages(null)
         renderThread.quitSafely()
         ioExecutor.shutdownNow()
