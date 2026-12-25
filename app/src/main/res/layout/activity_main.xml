@@ -50,8 +50,8 @@
                 android:id="@+id/iv_preview"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
-                android:scaleType="fitCenter"
-                android:contentDescription="Предпросмотр виджета" />
+                android:contentDescription="Предпросмотр виджета"
+                android:scaleType="fitCenter" />
 
             <TextView
                 android:id="@+id/tv_placeholder"
@@ -68,13 +68,13 @@
                 android:layout_height="wrap_content"
                 android:layout_gravity="bottom|center_horizontal"
                 android:layout_marginBottom="8dp"
-                android:text="By GalaxyMode"
-                android:textColor="#BBFFFFFF"
-                android:textSize="10sp"
                 android:shadowColor="#B3000000"
                 android:shadowDx="0"
                 android:shadowDy="1"
-                android:shadowRadius="4" />
+                android:shadowRadius="4"
+                android:text="By GalaxyMode"
+                android:textColor="#BBFFFFFF"
+                android:textSize="10sp" />
         </FrameLayout>
 
         <LinearLayout
@@ -106,21 +106,63 @@
                 android:progress="100" />
 
             <TextView
-                android:id="@+id/tv_speed_label"
+                android:id="@+id/tv_fps_label"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="14dp"
-                android:text="Скорость воспроизведения: оптимальная"
+                android:layout_marginTop="16dp"
+                android:text="Плавность видео: Умеренный (30 кадров)"
                 android:textColor="#FFFFFF"
                 android:textSize="14sp" />
 
-            <SeekBar
-                android:id="@+id/seek_speed"
+            <RadioGroup
+                android:id="@+id/rg_fps"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:max="200"
-                android:progress="140" />
+                android:layout_marginTop="10dp"
+                android:orientation="vertical">
+
+                <androidx.appcompat.widget.AppCompatRadioButton
+                    android:id="@+id/rb_fps_60"
+                    android:layout_width="match_parent"
+                    android:layout_height="46dp"
+                    android:background="@drawable/bg_fps_option"
+                    android:button="@null"
+                    android:gravity="center_vertical"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
+                    android:text="1. Плавный (60 кадров)"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp" />
+
+                <androidx.appcompat.widget.AppCompatRadioButton
+                    android:id="@+id/rb_fps_30"
+                    android:layout_width="match_parent"
+                    android:layout_height="46dp"
+                    android:layout_marginTop="8dp"
+                    android:background="@drawable/bg_fps_option"
+                    android:button="@null"
+                    android:checked="true"
+                    android:gravity="center_vertical"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
+                    android:text="2. Умеренный (30 кадров)"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp" />
+
+                <androidx.appcompat.widget.AppCompatRadioButton
+                    android:id="@+id/rb_fps_20"
+                    android:layout_width="match_parent"
+                    android:layout_height="46dp"
+                    android:layout_marginTop="8dp"
+                    android:background="@drawable/bg_fps_option"
+                    android:button="@null"
+                    android:gravity="center_vertical"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
+                    android:text="3. Низкий (20 кадров)"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp" />
+            </RadioGroup>
 
             <TextView
                 android:id="@+id/tv_info"
