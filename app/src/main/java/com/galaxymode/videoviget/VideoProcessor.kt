@@ -22,8 +22,37 @@ object VideoProcessor {
 
     const val PREFS_NAME = "videoviget_prefs"
     const val KEY_CORNER_PERCENT = "corner_percent"
-    const val KEY_FRAME_DELAY_MS = "frame_delay_ms"
+    const val KEY_TARGET_FPS = "target_fps"
+
+    const val FPS_60 = 60
+    const val FPS_30 = 30
+    const val FPS_20 = 20
+    const val DEFAULT_FPS = FPS_30
+
     private const val MUTED_VIDEO_NAME = "widget_video_muted.mp4"
+
+    fun normalizeFps(fps: Int): Int = when (fps) {
+        FPS_60, FPS_30, FPS_20 -> fps
+        else -> DEFAULT_FPS
+    }
+
+    fun getFrameDelayMs(fps: Int): Long = when (normalizeFps(fps)) {
+        FPS_60 -> 17L // ~60 кадров/сек
+        FPS_20 -> 50L // 20 кадров/сек
+        else -> 33L   // ~30 кадров/сек
+    }
+
+    fun getWidgetMaxSide(fps: Int): Int = when (normalizeFps(fps)) {
+        FPS_60 -> 280
+        FPS_20 -> 360
+        else -> 340
+    }
+
+    fun getFpsDisplayName(fps: Int): String = when (normalizeFps(fps)) {
+        FPS_60 -> "Плавный (60 кадров)"
+        FPS_20 -> "Низкий (20 кадров)"
+        else -> "Умеренный (30 кадров)"
+    }
 
     fun getSavedVideoFile(context: Context): File {
         return File(context.filesDir, MUTED_VIDEO_NAME)
@@ -31,7 +60,7 @@ object VideoProcessor {
 
     /**
      * Копирует видео и полностью удаляет аудиодорожку через MediaExtractor + MediaMuxer.
-     * Если формат контейнера нестандартный, безопасно сохраняет исходник для покадрового чтения без звука.
+     * Если формат контейнера нестандартный, сохраняет исходник для покадрового чтения без звука.
      */
     fun saveVideoWithoutAudio(context: Context, sourceUri: Uri): File {
         val tempInput = File(context.cacheDir, "temp_source_video.mp4")
@@ -147,11 +176,22 @@ object VideoProcessor {
     }
 
     /**
-     * Извлекает плавную последовательность кадров (без аудио),
-     * сохраняя исходные пропорции и экономя ОЗУ.
+     * Извлекает кадры под выбранную плавность (60 / 30 / 20 FPS).
+     * Использует RGB_565 и лимиты по длительности/размеру, чтобы не переполнить ОЗУ.
      */
-    fun extractFrames(videoFile: File, maxFrames: Int = 28, maxDurationMs: Long = 5000L): List<Bitmap> {
+    fun extractFrames(
+        videoFile: File,
+        targetFps: Int = DEFAULT_FPS,
+        shouldContinue: () -> Boolean = { true }
+    ): List<Bitmap> {
         if (!videoFile.exists()) return emptyList()
+
+        val safeFps = normalizeFps(targetFps)
+        val (maxFrames, maxDurationMs, maxSide) = when (safeFps) {
+            FPS_60 -> Triple(180, 3000L, 300) // до 3 сек при 60 FPS
+            FPS_20 -> Triple(120, 6000L, 400) // до 6 сек при 20 FPS
+            else -> Triple(150, 5000L, 360)   // до 5 сек при 30 FPS
+        }
 
         val result = mutableListOf<Bitmap>()
         val retriever = MediaMetadataRetriever()
@@ -163,24 +203,28 @@ object VideoProcessor {
 
             if (durationMs <= 0L) {
                 retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST)?.let {
-                    result.add(scaleDownProportional(it, 420))
+                    result.add(scaleDownToRgb565(it, maxSide))
                 }
                 return result
             }
 
             val effectiveDuration = minOf(durationMs, maxDurationMs)
-            val stepMs = maxOf(130L, effectiveDuration / maxFrames)
-            var timeMs = 0L
+            var frameIndex = 0
+            while (result.size < maxFrames) {
+                if (!shouldContinue()) {
+                    return emptyList()
+                }
+                val timeMs = (frameIndex * 1000L) / safeFps
+                if (timeMs >= effectiveDuration) break
 
-            while (timeMs < effectiveDuration && result.size < maxFrames) {
                 val raw = retriever.getFrameAtTime(
                     timeMs * 1000L,
                     MediaMetadataRetriever.OPTION_CLOSEST
                 )
                 if (raw != null) {
-                    result.add(scaleDownProportional(raw, 420))
+                    result.add(scaleDownToRgb565(raw, maxSide))
                 }
-                timeMs += stepMs
+                frameIndex++
             }
         } catch (_: Exception) {
         } finally {
@@ -192,18 +236,25 @@ object VideoProcessor {
         return result
     }
 
-    private fun scaleDownProportional(bitmap: Bitmap, maxSide: Int): Bitmap {
+    private fun scaleDownToRgb565(bitmap: Bitmap, maxSide: Int): Bitmap {
         val largest = maxOf(bitmap.width, bitmap.height)
-        if (largest <= maxSide) return bitmap
-        val ratio = maxSide.toFloat() / largest.toFloat()
+        val ratio = if (largest > maxSide) maxSide.toFloat() / largest.toFloat() else 1f
         val newW = (bitmap.width * ratio).toInt().coerceAtLeast(1)
         val newH = (bitmap.height * ratio).toInt().coerceAtLeast(1)
-        return Bitmap.createScaledBitmap(bitmap, newW, newH, true)
+
+        val compact = Bitmap.createBitmap(newW, newH, Bitmap.Config.RGB_565)
+        val canvas = Canvas(compact)
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        canvas.drawBitmap(bitmap, null, RectF(0f, 0f, newW.toFloat(), newH.toFloat()), paint)
+        if (bitmap !== compact && !bitmap.isRecycled) {
+            bitmap.recycle()
+        }
+        return compact
     }
 
     /**
      * Обрезает кадр по центру точно под текущий размер виджета (без растяжения)
-     * и скругляет углы. При cornerPercent = 100 края становятся идеальным полукругом.
+     * и скругляет углы. При cornerPercent = 100 края становятся полукругом.
      */
     fun cropAndRoundBitmap(
         source: Bitmap,
